@@ -1,0 +1,2 @@
+CHROM	POS	VCF_REF	ALT	FASTA_REF	Action	Reason
+chr3	16902881	TGN	T	TGB	RETAIN_UNRESOLVED	Reference_IUPAC_B_masked_to_N_by_Clair3
