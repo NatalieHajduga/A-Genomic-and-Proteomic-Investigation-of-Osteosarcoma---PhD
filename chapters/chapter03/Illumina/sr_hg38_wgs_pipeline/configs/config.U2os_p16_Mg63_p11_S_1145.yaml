@@ -1,0 +1,5 @@
+# Final three-sample tumour-only GRCh38 WGS batch.
+# Shared references, tools, threads and resources inherited from config.yaml.
+
+MASTER_LIST: "/mnt/nobackup/hbrown/projects/short_read/code/sr_hg38_wgs/sample_sheets/master.U2os_p16_Mg63_p11_S_1145.tsv"
+MUTECT_LIST: "/mnt/nobackup/hbrown/projects/short_read/code/sr_hg38_wgs/sample_sheets/mutect.U2os_p16_Mg63_p11_S_1145.tsv"

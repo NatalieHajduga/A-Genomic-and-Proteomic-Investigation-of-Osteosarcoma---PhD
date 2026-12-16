@@ -1,0 +1,8 @@
+name: short-read-qc
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - fastqc>=0.12
+  - multiqc>=1.25
+  - samtools>=1.20

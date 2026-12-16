@@ -1,0 +1,193 @@
+schema_version: 1
+
+project:
+  analysis_name: lung_osteo_configured_v5
+  input_manifest: D:/Hannah/short_read/short_read_R_analysis_7samples/metadata/samples.tsv
+  output_root: D:/Hannah/short_read/short_read_R_analysis_7samples/post_proc/configured_lung_osteo
+  append_timestamp: true
+  refuse_existing_run_directory: true
+  vaf_input_scale: fraction
+
+executables:
+  rterm: D:/Hannah/r/R-4.5.3/bin/x64/Rterm.exe
+  powershell: pwsh.exe
+
+scripts:
+  prepare_inputs: D:/Hannah/short_read/scripts/sr_hg38_wgs_configured_analysis_v5_20260911/prepare_inputs_v5.ps1
+  masood_snv: D:/Hannah/short_read/scripts/sr_hg38_wgs_postprocessing_v4_20260911/snvfiltering_v5_tumour_only_minimal.R
+  alex_snv_indel: D:/Hannah/short_read/scripts/sr_hg38_wgs_postprocessing_v4_20260911/filtering_tumour_only_snv_indel_v4_production.R
+  basic_maf_summary: D:/Hannah/short_read/scripts/sr_hg38_wgs_configured_analysis_v5_20260911/render_basic_maf_summary_v5.R
+  custom_multihit_oncoplot: D:/Hannah/short_read/scripts/sr_hg38_wgs_configured_analysis_v5_20260911/custom_driver_multihit_oncoplot_v5.R
+
+analysis_groups:
+  lung:
+    display_name: Lung adenocarcinoma
+    samples:
+      - pipeline_id: A549
+        biological_name: A549
+        plot_label: A549
+        sample_role: cancer_cell_line
+      - pipeline_id: H1975
+        biological_name: H1975
+        plot_label: H1975
+        sample_role: cancer_cell_line_identity_qc_pending
+    driver_genes:
+      - TP53
+      - KRAS
+      - EGFR
+      - PIK3CA
+      - STK11
+      - KEAP1
+      - SMARCA4
+      - CDKN2A
+      - RBM10
+      - ATR
+      - LRP1B
+      - CTNNA1
+      - PTPN14
+      - ARID1A
+    masood_branches:
+      - retained
+    alex_branches:
+      - retained
+      - lung_high_background_removed
+
+  osteosarcoma:
+    display_name: Osteosarcoma cell lines and normal osteoblast control
+    samples:
+      - pipeline_id: Saos2_p26
+        biological_name: SAOS-2
+        plot_label: Saos2_p26
+        sample_role: cancer_cell_line
+      - pipeline_id: HoS_p9
+        biological_name: HOS
+        plot_label: HoS_p9
+        sample_role: cancer_cell_line
+      - pipeline_id: U2os_p16
+        biological_name: U2OS
+        plot_label: U2os_p16
+        sample_role: cancer_cell_line
+      - pipeline_id: Mg63_p11
+        biological_name: MG63
+        plot_label: Mg63_p11
+        sample_role: cancer_cell_line
+      - pipeline_id: Hfob_p2
+        biological_name: HFOB 1.19
+        plot_label: Hfob_p2 (normal control)
+        sample_role: normal_osteoblast_control
+    driver_genes:
+      - TP53
+      - RB1
+      - KRAS
+      - PPM1D
+      - ATRX
+      - SPEN
+      - ANKRD11
+      - CAMTA1
+    masood_branches:
+      - historical_55_removed
+    alex_branches:
+      - historical_55_removed
+
+flag_sets:
+  historical_55:
+    provenance: Colleague-validated inherited list; retained exactly for historical comparability.
+    genes:
+      - MUC4
+      - TTN
+      - MUC16
+      - OBSCN
+      - AHNAK2
+      - SYNE1
+      - FLG
+      - MUC5B
+      - DNAH17
+      - PLEC
+      - DST
+      - SYNE2
+      - NEB
+      - HSPG2
+      - LAMA5
+      - AHNAK
+      - HMCN1
+      - USH2A
+      - DNAH11
+      - MACF1
+      - MUC17
+      - DNAH5
+      - GPR98
+      - FAT1
+      - PKD1
+      - MDN1
+      - RNF213
+      - RYR1
+      - DNAH2
+      - DNAH3
+      - DNAH8
+      - DNAH1
+      - DNAH9
+      - ABCA13
+      - SRRM2
+      - CUBN
+      - SPTBN5
+      - PKHD1
+      - LRP2
+      - FBN3
+      - CDH23
+      - DNAH10
+      - FAT4
+      - RYR3
+      - PKHD1L1
+      - FAT2
+      - CSMD1
+      - PCNT
+      - COL6A3
+      - FRAS1
+      - FCGBP
+      - RYR2
+      - HYDIN
+      - XIRP2
+      - LAMA1
+
+  lung_high_background:
+    provenance: Conservative lung high-background sensitivity list; never applied to the retained branch.
+    genes:
+      - TTN
+      - MUC16
+      - CSMD3
+      - USH2A
+      - FLG
+      - XIRP2
+      - PCDH15
+      - OBSCN
+      - SYNE1
+      - MUC4
+
+  lung_context_sensitive_caution:
+    provenance: Annotation-only genes; not automatically removed.
+    genes:
+      - RYR2
+      - LRP1B
+      - ZFHX4
+      - SPTA1
+      - CSMD1
+      - FAT3
+      - ZNF536
+      - NAV3
+      - COL11A1
+
+uniprot:
+  enabled_groups:
+    - osteosarcoma
+  source: vep_release_116_swissprot
+  accession_column: UniProt_accession
+  mapping_status_column: UniProt_mapping_status
+  note: SWISSPROT accessions from VEP 116 are mapped onto both Alex and Masood osteosarcoma tables by exact VARIANT_KEY and provide the Progenesis QI join key.
+
+visualisation:
+  maftools_basic_summary: true
+  maftools_driver_oncoplot: true
+  custom_multihit_merged_oncoplot: true
+  maximum_driver_genes: 20
+  include_only_observed_driver_genes: true
+  rainfall_plots: false

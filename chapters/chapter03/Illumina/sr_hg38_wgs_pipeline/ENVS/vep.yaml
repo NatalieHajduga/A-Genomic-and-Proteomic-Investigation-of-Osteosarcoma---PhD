@@ -1,0 +1,17 @@
+name: short-read-vep
+
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+
+dependencies:
+  - ensembl-vep=116.0
+  - htslib
+  - perl-dbi
+  - perl-dbd-mysql
+  - perl-list-moreutils
+  - perl-json
+  - perl-io-compress=2.201
+  - perl-compress-raw-zlib>=2.201
+  - perl-compress-raw-bzip2>=2.201

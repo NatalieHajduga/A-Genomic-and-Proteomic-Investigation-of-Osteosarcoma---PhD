@@ -1,0 +1,1231 @@
+__author__ = "Masood Zaka; hg38/WGS update and QOL revision prepared for Hannah Brown"
+__licence__ = "MIT"
+
+from snakemake.utils import min_version
+
+min_version("9.23")
+shell.executable("/usr/bin/bash")
+shell.prefix("set -euo pipefail; ")
+
+configfile: "config.yaml"
+
+# ---------------------------------------------------------------------
+# Shared runtime configuration
+# ---------------------------------------------------------------------
+
+THREAD_CFG = config.get("THREADS", {})
+RESOURCE_CFG = config.get("RESOURCES", {})
+TMP_ROOT = config["TMPDIR"]
+
+BWA_MEM_THREADS = int(THREAD_CFG.get("BWA_MEM", 16))
+SORT_THREADS = int(THREAD_CFG.get("SAMTOOLS_SORT", 3))
+RAW_FASTQC_THREADS = int(THREAD_CFG.get("RAW_FASTQC", 2))
+LANE_FLAGSTAT_THREADS = int(THREAD_CFG.get("LANE_FLAGSTAT", 2))
+GATK_THREADS = int(THREAD_CFG.get("GATK", 2))
+MUTECT2_PAIRHMM_THREADS = int(THREAD_CFG.get("MUTECT2_PAIRHMM", 8))
+MUTECT2_GC_THREADS = int(THREAD_CFG.get("MUTECT2_GC", 2))
+VEP_THREADS = int(THREAD_CFG.get("VEP", 8))
+
+# samtools sort -@ requests additional compression threads, so include its
+# main thread in the total scheduling claim.
+BWA_RULE_THREADS = BWA_MEM_THREADS + SORT_THREADS + 1
+MUTECT2_RULE_THREADS = MUTECT2_PAIRHMM_THREADS + MUTECT2_GC_THREADS
+
+MEM_BWA = int(RESOURCE_CFG.get("BWA_MEM_MB", 24000))
+MEM_PICARD = int(RESOURCE_CFG.get("PICARD_MEM_MB", 24000))
+MEM_GATK = int(RESOURCE_CFG.get("GATK_MEM_MB", 24000))
+MEM_MUTECT2 = int(RESOURCE_CFG.get("MUTECT2_MEM_MB", 28000))
+MEM_VEP = int(RESOURCE_CFG.get("VEP_MEM_MB", 16000))
+MEM_QC = int(RESOURCE_CFG.get("QC_MEM_MB", 4000))
+
+include: "SCRIPTS/functions.py"
+
+# ---------------------------------------------------------------------
+# Final targets
+# ---------------------------------------------------------------------
+
+ALL_RECALIBRATED_BAM = expand(
+    "BQSR_sample_lvl/{sample}.dedup.recalibrated.bam",
+    sample=SAMPLES,
+)
+
+LANE_QC = expand(
+    "QC/MultiQC/{sample}/{sample}.lane_multiqc.html",
+    sample=SAMPLES,
+)
+
+BAM_QC = expand(
+    "QC/MultiQC/{sample}/{sample}.bam_multiqc.html",
+    sample=SAMPLES,
+)
+
+WGS_METRICS = expand(
+    "QC/WgsMetrics/{sample}.wgs_metrics.txt",
+    sample=SAMPLES,
+)
+
+HS_METRICS = expand(
+    "QC/HsMetrics/{sample}.dedup.recalibrated.hs_metrics.txt",
+    sample=SAMPLES,
+)
+
+MUTECT_PAIRED = expand(
+    "MT2_Filt/{normal}.vs.{tumour}.somatic.vcf.gz",
+    zip,
+    normal=MT2_Paired["normal"].tolist(),
+    tumour=MT2_Paired["tumour"].tolist(),
+)
+
+VEP_PAIRED = expand(
+    "VEP/Paired/{normal}.vs.{tumour}.tsv",
+    zip,
+    normal=MT2_Paired["normal"].tolist(),
+    tumour=MT2_Paired["tumour"].tolist(),
+)
+
+MUTECT_TUMOUR_ONLY = expand(
+    "MT2_TumourOnly_Filt/PON.vs.{tumour}.somatic.vcf.gz",
+    tumour=MT2_TumourOnly,
+)
+
+VEP_TUMOUR_ONLY = expand(
+    "VEP/TumourOnly/PON.vs.{tumour}.tsv",
+    tumour=MT2_TumourOnly,
+)
+
+VALIDATION_TUMOUR_ONLY = expand(
+    "VALIDATION/{tumour}.tumour_only.validation.txt",
+    tumour=MT2_TumourOnly,
+)
+
+ALL = []
+ALL.extend(ALL_RECALIBRATED_BAM)
+ALL.extend(LANE_QC)
+ALL.extend(BAM_QC)
+
+if config["SEQUENCING"].get("WGS", False):
+    ALL.extend(WGS_METRICS)
+elif config["SEQUENCING"].get("WES", False) or config["SEQUENCING"].get("PANEL", False):
+    ALL.extend(HS_METRICS)
+
+if config["VARIANTCALLING"].get("Somatic", False):
+    if config["MUTECT2"].get("Paired", False):
+        ALL.extend(MUTECT_PAIRED)
+        ALL.extend(VEP_PAIRED)
+
+    if config["MUTECT2"].get("TumourOnly", False):
+        ALL.extend(MUTECT_TUMOUR_ONLY)
+        ALL.extend(VEP_TUMOUR_ONLY)
+        ALL.extend(VALIDATION_TUMOUR_ONLY)
+
+
+rule all:
+    input:
+        ALL
+
+
+# ---------------------------------------------------------------------
+# Raw FASTQ QC and alignment
+# ---------------------------------------------------------------------
+
+rule RawFastQC:
+    input:
+        unpack(bwa_input)
+    output:
+        R1_HTML="QC/FASTQ/{sample}/{runID}.R1_fastqc.html",
+        R1_ZIP="QC/FASTQ/{sample}/{runID}.R1_fastqc.zip",
+        R2_HTML="QC/FASTQ/{sample}/{runID}.R2_fastqc.html",
+        R2_ZIP="QC/FASTQ/{sample}/{runID}.R2_fastqc.zip"
+    threads:
+        RAW_FASTQC_THREADS
+    resources:
+        mem_mb=MEM_QC,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    priority:
+        20
+    conda:
+        "ENVS/qc.yaml"
+    log:
+        "LOGS/QC/FASTQ/{sample}/{runID}.log"
+    benchmark:
+        "LOGS/QC/FASTQ/{sample}/{runID}.tsv"
+    message:
+        "Running raw FASTQ QC for {wildcards.sample} {wildcards.runID}"
+    shell:
+        r"""
+        mkdir -p \
+            QC/FASTQ/{wildcards.sample} \
+            LOGS/QC/FASTQ/{wildcards.sample}
+
+        WORK=$(mktemp -d "{resources.tmpdir}/fastqc.{wildcards.sample}.{wildcards.runID}.XXXXXX")
+        trap 'rm -rf "$WORK"' EXIT
+
+        strip_fastq_suffix() {{
+            local name
+            name=$(basename "$1")
+            name=${{name%.gz}}
+            name=${{name%.fastq}}
+            name=${{name%.fq}}
+            printf '%s' "$name"
+        }}
+
+        R1_BASE=$(strip_fastq_suffix "{input.R1}")
+        R2_BASE=$(strip_fastq_suffix "{input.R2}")
+
+        fastqc \
+            --threads {threads} \
+            --noextract \
+            --quiet \
+            --outdir "$WORK" \
+            "{input.R1}" "{input.R2}" \
+            > {log} 2>&1
+
+        mv "$WORK/${{R1_BASE}}_fastqc.html" "{output.R1_HTML}"
+        mv "$WORK/${{R1_BASE}}_fastqc.zip"  "{output.R1_ZIP}"
+        mv "$WORK/${{R2_BASE}}_fastqc.html" "{output.R2_HTML}"
+        mv "$WORK/${{R2_BASE}}_fastqc.zip"  "{output.R2_ZIP}"
+        """
+
+
+rule BwaMemSort:
+    input:
+        unpack(bwa_input)
+    output:
+        BAM=temp("SamToSortedBam/{sample}.{runID}.bam"),
+        BAI=temp("SamToSortedBam/{sample}.{runID}.bam.bai")
+    params:
+        REF=config["REF"],
+        RG=bwa_readgroup,
+        BWA_THREADS=BWA_MEM_THREADS,
+        SORT_THREADS=SORT_THREADS
+    threads:
+        BWA_RULE_THREADS
+    resources:
+        mem_mb=MEM_BWA,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    priority:
+        50
+    conda:
+        "ENVS/bwa.yaml"
+    log:
+        "LOGS/BWA_MEM/{sample}.{runID}.log"
+    benchmark:
+        "LOGS/BWA_MEM/{sample}.{runID}.tsv"
+    message:
+        "Aligning {wildcards.sample} {wildcards.runID} to GRCh38 with BWA-MEM"
+    shell:
+        r"""
+        bwa mem \
+            -t {params.BWA_THREADS} \
+            -M \
+            -v 1 \
+            {params.RG} \
+            {params.REF} \
+            {input.R1} \
+            {input.R2} \
+            2> {log} | \
+        samtools sort \
+            -@ {params.SORT_THREADS} \
+            -m 1G \
+            -T {resources.tmpdir}/{wildcards.sample}.{wildcards.runID}.sort \
+            -o {output.BAM} \
+            -
+
+        samtools index -@ {params.SORT_THREADS} {output.BAM}
+        """
+
+
+rule LaneFlagStat:
+    input:
+        BAM="SamToSortedBam/{sample}.{runID}.bam"
+    output:
+        "QC/LANE_FLAGSTAT/{sample}/{runID}.flagstat"
+    threads:
+        LANE_FLAGSTAT_THREADS
+    resources:
+        mem_mb=2000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/samtools.yaml"
+    log:
+        "LOGS/QC/LANE_FLAGSTAT/{sample}/{runID}.log"
+    benchmark:
+        "LOGS/QC/LANE_FLAGSTAT/{sample}/{runID}.tsv"
+    message:
+        "Running lane-level flagstat for {wildcards.sample} {wildcards.runID}"
+    shell:
+        r"""
+        mkdir -p \
+            QC/LANE_FLAGSTAT/{wildcards.sample} \
+            LOGS/QC/LANE_FLAGSTAT/{wildcards.sample}
+
+        samtools flagstat -@ {threads} {input.BAM} > {output} 2> {log}
+        """
+
+
+# ---------------------------------------------------------------------
+# Sample-level BAM generation
+# ---------------------------------------------------------------------
+
+rule MergeBamList:
+    input:
+        mergebam_input
+    output:
+        BAM=temp("MergeBAMList/{sample}.bam"),
+        BAI=temp("MergeBAMList/{sample}.bai")
+    params:
+        REF=config["REF"],
+        INDEX="true",
+        VS="STRICT",
+        MRIR="8000000",
+        THREADING="true",
+        SO="coordinate"
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=MEM_PICARD,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MergeBAMList/{sample}.log"
+    benchmark:
+        "LOGS/MergeBAMList/{sample}.tsv"
+    message:
+        "Merging BAMs for {wildcards.sample}"
+    shell:
+        r"""
+        INPUT=""
+        for i in {input}; do
+            INPUT+=" --INPUT $i"
+        done
+
+        gatk --java-options \
+            "-Xmx20G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            MergeSamFiles \
+            $INPUT \
+            --OUTPUT {output.BAM} \
+            -R {params.REF} \
+            --TMP_DIR {resources.tmpdir} \
+            --MAX_RECORDS_IN_RAM {params.MRIR} \
+            --USE_THREADING {params.THREADING} \
+            --SORT_ORDER {params.SO} \
+            --CREATE_INDEX {params.INDEX} \
+            --VALIDATION_STRINGENCY {params.VS} \
+            2> {log}
+        """
+
+
+rule MarkDuplicates:
+    input:
+        BAM="MergeBAMList/{sample}.bam",
+        BAI="MergeBAMList/{sample}.bai"
+    output:
+        BAM=temp("MarkDuplicates/{sample}.dedup.bam"),
+        BAI=temp("MarkDuplicates/{sample}.dedup.bai"),
+        METRICS="MarkDuplicates/{sample}.MD.metrics.txt"
+    params:
+        REF=config["REF"],
+        INDEX="true",
+        VS="STRICT",
+        MRIR="3000000"
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=MEM_PICARD,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MarkDuplicates/{sample}.log"
+    benchmark:
+        "LOGS/MarkDuplicates/{sample}.tsv"
+    message:
+        "Marking duplicates for {wildcards.sample}"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx20G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            MarkDuplicates \
+            --INPUT {input.BAM} \
+            --OUTPUT {output.BAM} \
+            -R {params.REF} \
+            --TMP_DIR {resources.tmpdir} \
+            --METRICS_FILE {output.METRICS} \
+            --CREATE_INDEX {params.INDEX} \
+            --VALIDATION_STRINGENCY {params.VS} \
+            --MAX_RECORDS_IN_RAM {params.MRIR} \
+            2> {log}
+        """
+
+
+rule BaseRecal:
+    input:
+        BAM="MarkDuplicates/{sample}.dedup.bam",
+        BAI="MarkDuplicates/{sample}.dedup.bai"
+    output:
+        RECAL_DATA="BQSR_sample_lvl/{sample}.Recal_data.grp"
+    params:
+        REF=config["REF"],
+        INTERVAL_ARGS=gatk_interval_args,
+        DBSNP=config["DBSNP"],
+        KNOWN_INDELS=config["KNOWN_INDELS"],
+        MILLS_1KG_GOLD=config["MILLS_1KG_GOLD"]
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=MEM_GATK,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/BQSR_sample_lvl/{sample}.recal.log"
+    benchmark:
+        "LOGS/BQSR_sample_lvl/{sample}.recal.tsv"
+    message:
+        "Running GATK BaseRecalibrator for {wildcards.sample}"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx18G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            BaseRecalibrator \
+            -R {params.REF} \
+            -I {input.BAM} \
+            {params.INTERVAL_ARGS} \
+            --known-sites {params.DBSNP} \
+            --known-sites {params.KNOWN_INDELS} \
+            --known-sites {params.MILLS_1KG_GOLD} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.RECAL_DATA} \
+            2> {log}
+        """
+
+
+rule ApplyBqsr:
+    input:
+        BAM="MarkDuplicates/{sample}.dedup.bam",
+        BAI="MarkDuplicates/{sample}.dedup.bai",
+        RECAL_DATA="BQSR_sample_lvl/{sample}.Recal_data.grp"
+    output:
+        BAM=protected("BQSR_sample_lvl/{sample}.dedup.recalibrated.bam"),
+        BAI=protected("BQSR_sample_lvl/{sample}.dedup.recalibrated.bai")
+    params:
+        REF=config["REF"],
+        INTERVAL_ARGS=gatk_interval_args
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=MEM_GATK,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/BQSR_sample_lvl/{sample}.bqsr.log"
+    benchmark:
+        "LOGS/BQSR_sample_lvl/{sample}.bqsr.tsv"
+    message:
+        "Applying BQSR for {wildcards.sample}"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx18G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            ApplyBQSR \
+            -R {params.REF} \
+            -I {input.BAM} \
+            {params.INTERVAL_ARGS} \
+            --bqsr-recal-file {input.RECAL_DATA} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.BAM} \
+            2> {log}
+        """
+
+
+# ---------------------------------------------------------------------
+# Sample-level QC
+# ---------------------------------------------------------------------
+
+rule BamQC:
+    input:
+        BAM="BQSR_sample_lvl/{sample}.dedup.recalibrated.bam"
+    output:
+        HTML="QC/BAMQC/{sample}.dedup.recalibrated_fastqc.html",
+        ZIP="QC/BAMQC/{sample}.dedup.recalibrated_fastqc.zip"
+    threads:
+        2
+    resources:
+        mem_mb=MEM_QC,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/qc.yaml"
+    log:
+        "LOGS/QC/BAMQC/{sample}.log"
+    benchmark:
+        "LOGS/QC/BAMQC/{sample}.tsv"
+    message:
+        "Running final BAM FastQC for {wildcards.sample}"
+    shell:
+        r"""
+        fastqc \
+            -f bam \
+            -t {threads} \
+            --noextract \
+            {input.BAM} \
+            -o QC/BAMQC \
+            2> {log}
+        """
+
+
+rule SamtoolsFlagStat:
+    input:
+        BAM="BQSR_sample_lvl/{sample}.dedup.recalibrated.bam"
+    output:
+        FLAGSTAT="QC/SAMTOOLSFLAGSTAT/{sample}.dedup.recalibrated.flagstat"
+    threads:
+        2
+    resources:
+        mem_mb=2000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/samtools.yaml"
+    log:
+        "LOGS/QC/SAMTOOLSFLAGSTAT/{sample}.log"
+    benchmark:
+        "LOGS/QC/SAMTOOLSFLAGSTAT/{sample}.tsv"
+    shell:
+        r"""
+        samtools flagstat -@ {threads} {input.BAM} > {output.FLAGSTAT} 2> {log}
+        """
+
+
+rule WgsMetrics:
+    input:
+        BAM="BQSR_sample_lvl/{sample}.dedup.recalibrated.bam",
+        BAI="BQSR_sample_lvl/{sample}.dedup.recalibrated.bai"
+    output:
+        METRICS="QC/WgsMetrics/{sample}.wgs_metrics.txt"
+    params:
+        REF=config["REF"]
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=MEM_PICARD,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/QC/WgsMetrics/{sample}.log"
+    benchmark:
+        "LOGS/QC/WgsMetrics/{sample}.tsv"
+    message:
+        "Collecting WGS metrics for {wildcards.sample}"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx18G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            CollectWgsMetrics \
+            --INPUT {input.BAM} \
+            --OUTPUT {output.METRICS} \
+            --REFERENCE_SEQUENCE {params.REF} \
+            --TMP_DIR {resources.tmpdir} \
+            2> {log}
+        """
+
+
+rule HsMetrics:
+    input:
+        BAM="BQSR_sample_lvl/{sample}.dedup.recalibrated.bam"
+    output:
+        METRICS="QC/HsMetrics/{sample}.dedup.recalibrated.hs_metrics.txt"
+    params:
+        T_INTERVALS=config.get("T_INTERVALS"),
+        B_INTERVALS=config.get("B_INTERVALS")
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=MEM_PICARD,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/QC/HsMetrics/{sample}.HsMetrics.log"
+    benchmark:
+        "LOGS/QC/HsMetrics/{sample}.HsMetrics.tsv"
+    message:
+        "Collecting hybrid-selection metrics for {wildcards.sample}"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx18G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            CollectHsMetrics \
+            --BAIT_INTERVALS {params.B_INTERVALS} \
+            --INPUT {input.BAM} \
+            --OUTPUT {output.METRICS} \
+            --TARGET_INTERVALS {params.T_INTERVALS} \
+            --TMP_DIR {resources.tmpdir} \
+            2> {log}
+        """
+
+
+rule MultiqcLane:
+    input:
+        lane_multiqc_inputs
+    output:
+        REPORT=protected("QC/MultiQC/{sample}/{sample}.lane_multiqc.html")
+    threads:
+        1
+    resources:
+        mem_mb=MEM_QC,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/qc.yaml"
+    log:
+        "LOGS/QC/MULTIQC/{sample}.lane.log"
+    benchmark:
+        "LOGS/QC/MULTIQC/{sample}.lane.tsv"
+    message:
+        "Creating lane-level MultiQC report for {wildcards.sample}"
+    shell:
+        r"""
+        mkdir -p QC/MultiQC/{wildcards.sample} LOGS/QC/MULTIQC
+
+        multiqc {input} \
+            -m fastqc \
+            -m samtools \
+            --filename {wildcards.sample}.lane_multiqc.html \
+            --outdir QC/MultiQC/{wildcards.sample} \
+            --force \
+            --quiet \
+            --require-logs \
+            > {log} 2>&1
+        """
+
+
+rule MultiqcBAM:
+    input:
+        sample_bam_multiqc_inputs
+    output:
+        REPORT=protected("QC/MultiQC/{sample}/{sample}.bam_multiqc.html")
+    threads:
+        1
+    resources:
+        mem_mb=MEM_QC,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/qc.yaml"
+    log:
+        "LOGS/QC/MULTIQC/{sample}.bam.log"
+    benchmark:
+        "LOGS/QC/MULTIQC/{sample}.bam.tsv"
+    message:
+        "Creating final BAM MultiQC report for {wildcards.sample}"
+    shell:
+        r"""
+        mkdir -p QC/MultiQC/{wildcards.sample} LOGS/QC/MULTIQC
+
+        multiqc {input} \
+            -m fastqc \
+            -m samtools \
+            -m picard \
+            --filename {wildcards.sample}.bam_multiqc.html \
+            --outdir QC/MultiQC/{wildcards.sample} \
+            --force \
+            --quiet \
+            --require-logs \
+            > {log} 2>&1
+        """
+
+
+# ---------------------------------------------------------------------
+# Mutect2 paired tumour-normal mode
+# ---------------------------------------------------------------------
+
+rule Mutect_Paired:
+    input:
+        unpack(mutect_paired_inputs)
+    output:
+        F1R2="MT2/{normal}.vs.{tumour}.f1r2.tar.gz",
+        VCF="MT2/{normal}.vs.{tumour}.vcf.gz",
+        IDX="MT2/{normal}.vs.{tumour}.vcf.gz.tbi",
+        STATS="MT2/{normal}.vs.{tumour}.vcf.gz.stats"
+    params:
+        REF=config["REF"],
+        INTERVAL_ARGS=gatk_interval_args,
+        AF_ONLY_GNOMAD=config["AF_ONLY_GNOMAD"],
+        PON_ARGS=mutect_pon_args,
+        NORMAL_NAME="{normal}",
+        PAIRHMM_THREADS=MUTECT2_PAIRHMM_THREADS,
+        GC_THREADS=MUTECT2_GC_THREADS
+    threads:
+        MUTECT2_RULE_THREADS
+    resources:
+        mem_mb=MEM_MUTECT2,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MT2/{normal}.vs.{tumour}.log"
+    benchmark:
+        "LOGS/MT2/{normal}.vs.{tumour}.tsv"
+    message:
+        "Running paired Mutect2 for {wildcards.normal} vs {wildcards.tumour}"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx18G -XX:ParallelGCThreads={params.GC_THREADS} -Djava.io.tmpdir={resources.tmpdir}" \
+            Mutect2 \
+            -R {params.REF} \
+            -I {input.TUMOUR} \
+            -I {input.NORMAL} \
+            -normal {params.NORMAL_NAME} \
+            {params.INTERVAL_ARGS} \
+            --germline-resource {params.AF_ONLY_GNOMAD} \
+            {params.PON_ARGS} \
+            --native-pair-hmm-threads {params.PAIRHMM_THREADS} \
+            --tmp-dir {resources.tmpdir} \
+            --f1r2-tar-gz {output.F1R2} \
+            -O {output.VCF} \
+            2> {log}
+        """
+
+
+rule ReadsOrientation_Paired:
+    input:
+        F1R2="MT2/{normal}.vs.{tumour}.f1r2.tar.gz"
+    output:
+        LROM="MT2_Filt/{normal}.vs.{tumour}.read-orientation-model.tar.gz"
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=4000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MT2_Filt/{normal}.vs.{tumour}.readsOrientation.log"
+    benchmark:
+        "LOGS/MT2_Filt/{normal}.vs.{tumour}.readsOrientation.tsv"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx2G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            LearnReadOrientationModel \
+            -I {input.F1R2} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.LROM} \
+            2> {log}
+        """
+
+
+rule GetPileupsummaries_Paired:
+    input:
+        unpack(mutect_paired_inputs)
+    output:
+        PS_N="MT2_Filt/{normal}.vs.{tumour}_N.getpileupsummaries.table",
+        PS_T="MT2_Filt/{normal}.vs.{tumour}_T.getpileupsummaries.table"
+    params:
+        COMMON_SITES=config["COMMON_SITES"]
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=16000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MT2_Filt/{normal}.vs.{tumour}.getPileupsummaries.log"
+    benchmark:
+        "LOGS/MT2_Filt/{normal}.vs.{tumour}.getPileupsummaries.tsv"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx12G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            GetPileupSummaries \
+            -I {input.NORMAL} \
+            -V {params.COMMON_SITES} \
+            -L {params.COMMON_SITES} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.PS_N} \
+            2> {log}
+
+        gatk --java-options \
+            "-Xmx12G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            GetPileupSummaries \
+            -I {input.TUMOUR} \
+            -V {params.COMMON_SITES} \
+            -L {params.COMMON_SITES} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.PS_T} \
+            2>> {log}
+        """
+
+
+rule CalculateContamination_Paired:
+    input:
+        PS_N="MT2_Filt/{normal}.vs.{tumour}_N.getpileupsummaries.table",
+        PS_T="MT2_Filt/{normal}.vs.{tumour}_T.getpileupsummaries.table"
+    output:
+        CT="MT2_Filt/{normal}.vs.{tumour}.calculatecontamination.table",
+        ST="MT2_Filt/{normal}.vs.{tumour}.segment.table"
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=16000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MT2_Filt/{normal}.vs.{tumour}.calculateContamination.log"
+    benchmark:
+        "LOGS/MT2_Filt/{normal}.vs.{tumour}.calculateContamination.tsv"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx12G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            CalculateContamination \
+            -I {input.PS_T} \
+            -matched {input.PS_N} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.CT} \
+            --tumor-segmentation {output.ST} \
+            2> {log}
+        """
+
+
+rule Filter_MutectCalls_Paired:
+    input:
+        VCF="MT2/{normal}.vs.{tumour}.vcf.gz",
+        IDX="MT2/{normal}.vs.{tumour}.vcf.gz.tbi",
+        STATS="MT2/{normal}.vs.{tumour}.vcf.gz.stats",
+        CT="MT2_Filt/{normal}.vs.{tumour}.calculatecontamination.table",
+        ST="MT2_Filt/{normal}.vs.{tumour}.segment.table",
+        LROM="MT2_Filt/{normal}.vs.{tumour}.read-orientation-model.tar.gz"
+    output:
+        F_STATS="MT2_Filt/{normal}.vs.{tumour}.filtering.stats",
+        UNFILTERED_VCF="MT2_Filt/{normal}.vs.{tumour}.unfiltered.vcf.gz",
+        UNFILTERED_IDX="MT2_Filt/{normal}.vs.{tumour}.unfiltered.vcf.gz.tbi",
+        SOMATIC_VCF=protected("MT2_Filt/{normal}.vs.{tumour}.somatic.vcf.gz"),
+        SOMATIC_IDX=protected("MT2_Filt/{normal}.vs.{tumour}.somatic.vcf.gz.tbi")
+    params:
+        REF=config["REF"],
+        INTERVAL_ARGS=gatk_interval_args
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=16000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MT2_Filt/{normal}.vs.{tumour}.log"
+    benchmark:
+        "LOGS/MT2_Filt/{normal}.vs.{tumour}.tsv"
+    message:
+        "Filtering paired Mutect2 calls for {wildcards.normal} vs {wildcards.tumour}"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx12G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            FilterMutectCalls \
+            -R {params.REF} \
+            -V {input.VCF} \
+            --tumor-segmentation {input.ST} \
+            --contamination-table {input.CT} \
+            --ob-priors {input.LROM} \
+            -stats {input.STATS} \
+            --filtering-stats {output.F_STATS} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.UNFILTERED_VCF} \
+            2> {log}
+
+        gatk --java-options \
+            "-Xmx12G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            SelectVariants \
+            -R {params.REF} \
+            -V {output.UNFILTERED_VCF} \
+            {params.INTERVAL_ARGS} \
+            --exclude-filtered \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.SOMATIC_VCF} \
+            2>> {log}
+        """
+
+
+rule VEP_Paired:
+    input:
+        VCF="MT2_Filt/{normal}.vs.{tumour}.somatic.vcf.gz",
+        IDX="MT2_Filt/{normal}.vs.{tumour}.somatic.vcf.gz.tbi"
+    output:
+        VEP=protected("VEP/Paired/{normal}.vs.{tumour}.tsv")
+    params:
+        REF=config["REF"],
+        VEP_DATA=config["VEP_DATA"],
+        ASSEMBLY=config["VEP_ASSEMBLY"],
+        SPECIES=config.get("VEP_SPECIES", "homo_sapiens"),
+        CACHE_VERSION=config.get("VEP_CACHE_VERSION", 116)
+    threads:
+        VEP_THREADS
+    resources:
+        mem_mb=MEM_VEP,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/vep.yaml"
+    log:
+        "LOGS/VEP/{normal}.vs.{tumour}.log"
+    benchmark:
+        "LOGS/VEP/{normal}.vs.{tumour}.tsv"
+    shell:
+        r"""
+        vep \
+            -i {input.VCF} \
+            --offline \
+            --cache \
+            --cache_version {params.CACHE_VERSION} \
+            --species {params.SPECIES} \
+            --dir_cache {params.VEP_DATA} \
+            --assembly {params.ASSEMBLY} \
+            --fasta {params.REF} \
+            --everything \
+            --nearest symbol \
+            --total_length \
+            --force_overwrite \
+            --tab \
+            -o {output.VEP} \
+            --buffer_size 5000 \
+            --fork {threads} \
+            --pick_allele \
+            --show_ref_allele \
+            2> {log}
+        """
+
+
+# ---------------------------------------------------------------------
+# Mutect2 tumour-only mode
+# ---------------------------------------------------------------------
+
+rule Mutect_TumorOnly:
+    input:
+        unpack(mutect_tumour_only_inputs)
+    output:
+        F1R2="MT2_TumourOnly/PON.vs.{tumour}.f1r2.tar.gz",
+        VCF="MT2_TumourOnly/PON.vs.{tumour}.vcf.gz",
+        IDX="MT2_TumourOnly/PON.vs.{tumour}.vcf.gz.tbi",
+        STATS="MT2_TumourOnly/PON.vs.{tumour}.vcf.gz.stats"
+    params:
+        REF=config["REF"],
+        INTERVAL_ARGS=gatk_interval_args,
+        AF_ONLY_GNOMAD=config["AF_ONLY_GNOMAD"],
+        PON_ARGS=mutect_pon_args,
+        PAIRHMM_THREADS=MUTECT2_PAIRHMM_THREADS,
+        GC_THREADS=MUTECT2_GC_THREADS
+    threads:
+        MUTECT2_RULE_THREADS
+    resources:
+        mem_mb=MEM_MUTECT2,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MT2_TumourOnly/PON.vs.{tumour}.log"
+    benchmark:
+        "LOGS/MT2_TumourOnly/PON.vs.{tumour}.tsv"
+    message:
+        "Running tumour-only Mutect2 for {wildcards.tumour}"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx18G -XX:ParallelGCThreads={params.GC_THREADS} -Djava.io.tmpdir={resources.tmpdir}" \
+            Mutect2 \
+            -R {params.REF} \
+            -I {input.TUMOUR} \
+            {params.INTERVAL_ARGS} \
+            --germline-resource {params.AF_ONLY_GNOMAD} \
+            {params.PON_ARGS} \
+            --native-pair-hmm-threads {params.PAIRHMM_THREADS} \
+            --tmp-dir {resources.tmpdir} \
+            --f1r2-tar-gz {output.F1R2} \
+            -O {output.VCF} \
+            2> {log}
+        """
+
+
+rule ReadsOrientation_TumourOnly:
+    input:
+        F1R2="MT2_TumourOnly/PON.vs.{tumour}.f1r2.tar.gz"
+    output:
+        LROM="MT2_TumourOnly_Filt/PON.vs.{tumour}.read-orientation-model.tar.gz"
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=4000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MT2_TumourOnly_Filt/PON.vs.{tumour}.readsOrientation_TumourOnly.log"
+    benchmark:
+        "LOGS/MT2_TumourOnly_Filt/PON.vs.{tumour}.readsOrientation_TumourOnly.tsv"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx2G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            LearnReadOrientationModel \
+            -I {input.F1R2} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.LROM} \
+            2> {log}
+        """
+
+
+rule GetPileupsummaries_TumourOnly:
+    input:
+        unpack(mutect_tumour_only_inputs)
+    output:
+        PS_T="MT2_TumourOnly_Filt/PON.vs.{tumour}_T.getpileupsummaries.table"
+    params:
+        COMMON_SITES=config["COMMON_SITES"]
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=16000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MT2_TumourOnly_Filt/PON.vs.{tumour}.getPileupsummaries_TumourOnly.log"
+    benchmark:
+        "LOGS/MT2_TumourOnly_Filt/PON.vs.{tumour}.getPileupsummaries_TumourOnly.tsv"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx12G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            GetPileupSummaries \
+            -I {input.TUMOUR} \
+            -V {params.COMMON_SITES} \
+            -L {params.COMMON_SITES} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.PS_T} \
+            2> {log}
+        """
+
+
+rule CalculateContamination_TumourOnly:
+    input:
+        PS_T="MT2_TumourOnly_Filt/PON.vs.{tumour}_T.getpileupsummaries.table"
+    output:
+        CT="MT2_TumourOnly_Filt/PON.vs.{tumour}.calculateContamination_TumourOnly.table",
+        ST="MT2_TumourOnly_Filt/PON.vs.{tumour}.segment_TumourOnly.table"
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=16000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MT2_TumourOnly_Filt/PON.vs.{tumour}.calculateContamination_TumourOnly.log"
+    benchmark:
+        "LOGS/MT2_TumourOnly_Filt/PON.vs.{tumour}.calculateContamination_TumourOnly.tsv"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx12G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            CalculateContamination \
+            -I {input.PS_T} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.CT} \
+            --tumor-segmentation {output.ST} \
+            2> {log}
+        """
+
+
+rule Filter_MutectCalls_TumourOnly:
+    input:
+        VCF="MT2_TumourOnly/PON.vs.{tumour}.vcf.gz",
+        IDX="MT2_TumourOnly/PON.vs.{tumour}.vcf.gz.tbi",
+        STATS="MT2_TumourOnly/PON.vs.{tumour}.vcf.gz.stats",
+        CT="MT2_TumourOnly_Filt/PON.vs.{tumour}.calculateContamination_TumourOnly.table",
+        ST="MT2_TumourOnly_Filt/PON.vs.{tumour}.segment_TumourOnly.table",
+        LROM="MT2_TumourOnly_Filt/PON.vs.{tumour}.read-orientation-model.tar.gz"
+    output:
+        F_STATS="MT2_TumourOnly_Filt/PON.vs.{tumour}.filtering.stats",
+        UNFILTERED_VCF="MT2_TumourOnly_Filt/PON.vs.{tumour}.unfiltered.vcf.gz",
+        UNFILTERED_IDX="MT2_TumourOnly_Filt/PON.vs.{tumour}.unfiltered.vcf.gz.tbi",
+        SOMATIC_VCF=protected("MT2_TumourOnly_Filt/PON.vs.{tumour}.somatic.vcf.gz"),
+        SOMATIC_IDX=protected("MT2_TumourOnly_Filt/PON.vs.{tumour}.somatic.vcf.gz.tbi")
+    params:
+        REF=config["REF"],
+        INTERVAL_ARGS=gatk_interval_args
+    threads:
+        GATK_THREADS
+    resources:
+        mem_mb=16000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/gatk4.yaml"
+    log:
+        "LOGS/MT2_TumourOnly_Filt/PON.vs.{tumour}.log"
+    benchmark:
+        "LOGS/MT2_TumourOnly_Filt/PON.vs.{tumour}.tsv"
+    message:
+        "Filtering tumour-only Mutect2 calls for {wildcards.tumour}"
+    shell:
+        r"""
+        gatk --java-options \
+            "-Xmx12G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            FilterMutectCalls \
+            -R {params.REF} \
+            -V {input.VCF} \
+            --tumor-segmentation {input.ST} \
+            --contamination-table {input.CT} \
+            --ob-priors {input.LROM} \
+            -stats {input.STATS} \
+            --filtering-stats {output.F_STATS} \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.UNFILTERED_VCF} \
+            2> {log}
+
+        gatk --java-options \
+            "-Xmx12G -XX:ParallelGCThreads={threads} -Djava.io.tmpdir={resources.tmpdir}" \
+            SelectVariants \
+            -R {params.REF} \
+            -V {output.UNFILTERED_VCF} \
+            {params.INTERVAL_ARGS} \
+            --exclude-filtered \
+            --tmp-dir {resources.tmpdir} \
+            -O {output.SOMATIC_VCF} \
+            2>> {log}
+        """
+
+
+rule VEP_TumourOnly:
+    input:
+        VCF="MT2_TumourOnly_Filt/PON.vs.{tumour}.somatic.vcf.gz",
+        IDX="MT2_TumourOnly_Filt/PON.vs.{tumour}.somatic.vcf.gz.tbi"
+    output:
+        VEP=protected("VEP/TumourOnly/PON.vs.{tumour}.tsv")
+    params:
+        REF=config["REF"],
+        VEP_DATA=config["VEP_DATA"],
+        ASSEMBLY=config["VEP_ASSEMBLY"],
+        SPECIES=config.get("VEP_SPECIES", "homo_sapiens"),
+        CACHE_VERSION=config.get("VEP_CACHE_VERSION", 116)
+    threads:
+        VEP_THREADS
+    resources:
+        mem_mb=MEM_VEP,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/vep.yaml"
+    log:
+        "LOGS/VEP/PON.vs.{tumour}.log"
+    benchmark:
+        "LOGS/VEP/PON.vs.{tumour}.tsv"
+    shell:
+        r"""
+        vep \
+            -i {input.VCF} \
+            --offline \
+            --cache \
+            --cache_version {params.CACHE_VERSION} \
+            --species {params.SPECIES} \
+            --dir_cache {params.VEP_DATA} \
+            --assembly {params.ASSEMBLY} \
+            --fasta {params.REF} \
+            --everything \
+            --nearest symbol \
+            --total_length \
+            --force_overwrite \
+            --tab \
+            -o {output.VEP} \
+            --buffer_size 5000 \
+            --fork {threads} \
+            --pick_allele \
+            --show_ref_allele \
+            2> {log}
+        """
+
+
+rule ValidateTumourOnlyOutputs:
+    input:
+        BAM="BQSR_sample_lvl/{tumour}.dedup.recalibrated.bam",
+        BAI="BQSR_sample_lvl/{tumour}.dedup.recalibrated.bai",
+        VCF="MT2_TumourOnly_Filt/PON.vs.{tumour}.somatic.vcf.gz",
+        VCF_IDX="MT2_TumourOnly_Filt/PON.vs.{tumour}.somatic.vcf.gz.tbi",
+        VEP="VEP/TumourOnly/PON.vs.{tumour}.tsv"
+    output:
+        REPORT="VALIDATION/{tumour}.tumour_only.validation.txt"
+    threads:
+        1
+    resources:
+        mem_mb=2000,
+        io_heavy=1,
+        tmpdir=TMP_ROOT
+    conda:
+        "ENVS/samtools.yaml"
+    log:
+        "LOGS/VALIDATION/{tumour}.tumour_only.log"
+    benchmark:
+        "LOGS/VALIDATION/{tumour}.tumour_only.tsv"
+    message:
+        "Validating final tumour-only outputs for {wildcards.tumour}"
+    shell:
+        r"""
+        mkdir -p VALIDATION LOGS/VALIDATION
+
+        {{
+            echo "FINAL TUMOUR-ONLY OUTPUT VALIDATION"
+            echo "==================================="
+            echo "Sample: {wildcards.tumour}"
+            echo "Generated: $(date --iso-8601=seconds)"
+            echo
+
+            test -s {input.BAM}
+            test -s {input.BAI}
+            test -s {input.VCF}
+            test -s {input.VCF_IDX}
+            test -s {input.VEP}
+
+            samtools quickcheck -v {input.BAM}
+            gzip -t {input.VCF}
+
+            VCF_SAMPLE=$(zgrep '^#CHROM' {input.VCF} | tail -n 1 | awk -F '\t' '{{print $NF}}')
+            if [[ "$VCF_SAMPLE" != "{wildcards.tumour}" ]]; then
+                echo "ERROR: VCF sample '$VCF_SAMPLE' does not match {wildcards.tumour}" >&2
+                exit 1
+            fi
+
+            VCF_RECORDS=$(zgrep -vc '^#' {input.VCF} || :)
+            VEP_ROWS=$(grep -vc '^#' {input.VEP} || :)
+
+            echo "BAM quickcheck: PASSED"
+            echo "VCF gzip integrity: PASSED"
+            echo "VCF sample: $VCF_SAMPLE"
+            echo "Filtered VCF records: $VCF_RECORDS"
+            echo "VEP non-comment rows: $VEP_ROWS"
+        }} > {output.REPORT} 2> {log}
+        """

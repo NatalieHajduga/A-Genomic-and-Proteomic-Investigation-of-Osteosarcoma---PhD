@@ -1,0 +1,7 @@
+name: illumina_manta_1.6.0
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - manta=1.6.0

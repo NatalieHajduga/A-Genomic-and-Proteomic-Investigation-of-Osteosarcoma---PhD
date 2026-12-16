@@ -1,0 +1,5 @@
+# Three-sample tumour-only WGS batch.
+# Shared references, tools, threads and resources inherited from config.yaml.
+
+MASTER_LIST: "/mnt/nobackup/hbrown/projects/short_read/code/sr_hg38_wgs/sample_sheets/master.H1975_Hfob_p2_HoS_p9.tsv"
+MUTECT_LIST: "/mnt/nobackup/hbrown/projects/short_read/code/sr_hg38_wgs/sample_sheets/mutect.H1975_Hfob_p2_HoS_p9.tsv"

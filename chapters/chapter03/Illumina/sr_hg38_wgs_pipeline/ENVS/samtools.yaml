@@ -1,0 +1,6 @@
+name: short-read-samtools
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - samtools>=1.20

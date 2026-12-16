@@ -1,0 +1,13 @@
+name: short-read-snakemake
+
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+
+dependencies:
+  - python>=3.11,<3.13
+  - snakemake>=9.0
+  - pandas>=2.0
+  - conda>=24.7.1
+  - mamba

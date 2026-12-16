@@ -1,0 +1,4 @@
+# Minimal per-sample overlay. Shared references, modes, threads and
+# resource settings are inherited from config.yaml.
+MASTER_LIST: "/mnt/nobackup/hbrown/projects/short_read/code/sr_hg38_wgs/sample_sheets/master.Saos2_p26.tsv"
+MUTECT_LIST: "/mnt/nobackup/hbrown/projects/short_read/code/sr_hg38_wgs/sample_sheets/mutect.Saos2_p26.tsv"
