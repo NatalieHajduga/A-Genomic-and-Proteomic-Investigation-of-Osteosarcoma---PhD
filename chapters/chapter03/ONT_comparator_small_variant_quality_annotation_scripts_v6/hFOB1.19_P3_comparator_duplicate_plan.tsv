@@ -1,7 +1,0 @@
-CHROM	POS	REF	ALT	Source_parent_row	Representative	Expected_QUAL	Expected_GT	Expected_DP	Expected_AD	Expected_AF	Reason
-chr5	130800064	A	ATATATATATAAATGTATATATATATAATGAT	1992992	YES	13.31	1/1	6	2,4	0.6667	Higher_QUAL_display_representative_with_all_source_evidence_retained
-chr5	130800064	A	ATATATATATAAATGTATATATATATAATGAT	1992993	NO	9.44	0/1	6	4,1	0.1667	Equivalent_normalised_allele_retained_in_evidence_table
-chr7	35631832	A	AAAATTATATATAAATATATAAATATAT	2498940	YES	17.72	1/1	6	1,5	0.8333	Higher_QUAL_display_representative_with_all_source_evidence_retained
-chr7	35631832	A	AAAATTATATATAAATATATAAATATAT	2498941	NO	8.83	0/1	6	5,1	0.1667	Equivalent_normalised_allele_retained_in_evidence_table
-chr7	119747841	A	AATGTATATAAATGCATATACATATATATAT	2661623	YES	16.72	0/1	6	5,1	0.1667	Higher_QUAL_display_representative_with_all_source_evidence_retained
-chr7	119747841	A	AATGTATATAAATGCATATACATATATATAT	2661624	NO	9.09	0/1	6	4,1	0.1667	Equivalent_normalised_allele_retained_in_evidence_table
