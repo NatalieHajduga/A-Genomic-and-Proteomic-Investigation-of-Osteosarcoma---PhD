@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "small_variant_depth_review_below": 10,
+  "small_variant_alt_depth_review_below": 3,
+  "population_frequency_review_at_or_above": 0.001,
+  "interpretation": "These values flag records for manual review; they do not exclude variants, change caller filters, or establish somatic origin.",
+  "functional_groups_use": "All VEP CSQ annotations, with preferred annotations recorded separately.",
+  "gene_join": "Exact gene symbols only; source gene identifiers retained for manual mapping.",
+  "structural_review": "CDS overlap, other split gene overlap, regulatory annotation, other annotation, or unresolved annotation; clinical ranks are context only."
+}
+
